@@ -35,50 +35,6 @@ def get_cdek_token(client_id: str, client_secret: str) -> str:
     return resp.json()["access_token"]
 
 
-def _parse_tariffs(data):
-    """Устойчиво достаёт список тарифов из ответа СДЭК (поля code/tariff_code, name/tariff_name)."""
-    if isinstance(data, dict):
-        data = data.get("tariffs") or data.get("entity") or data.get("data") or []
-    if not isinstance(data, list):
-        return []
-    out = []
-    for el in data:
-        if not isinstance(el, dict):
-            continue
-        code = el.get("code") or el.get("tariff_code")
-        if code is None:
-            continue
-        try:
-            code = int(code)
-        except (TypeError, ValueError):
-            continue
-        name = el.get("name") or el.get("tariff_name") or el.get("title") or f"Тариф {code}"
-        out.append((code, str(name)))
-    return out
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_available_tariffs(client_id: str, client_secret: str):
-    """Пытается получить список доступных по договору тарифов. Возвращает список (code, name) или None."""
-    try:
-        token = get_cdek_token(client_id, client_secret)
-    except Exception:
-        return None
-    headers = {"Authorization": f"Bearer {token}"}
-    # Основной документированный метод + запасной
-    for url in ("https://api.cdek.ru/v2/calculator/alltariffs",
-                "https://api.cdek.ru/v2/tariff/list"):
-        try:
-            resp = requests.get(url, headers=headers, params={"lang": "ru"}, timeout=30)
-            if resp.status_code == 200:
-                parsed = _parse_tariffs(resp.json())
-                if parsed:
-                    return parsed
-        except Exception:
-            continue
-    return None
-
-
 @st.cache_data(ttl=86400, show_spinner="Загружаем актуальную базу ПВЗ СДЭК по России...")
 def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     token = get_cdek_token(client_id, client_secret)
@@ -117,9 +73,9 @@ def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     return df
 
 
-def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
-                     weight: int, length: int, width: int, height: int):
-    """Возвращает (total_sum, period_min, period_max, error_text). error_text=None при успехе."""
+def calculate_tariff_debug(token: str, from_code: int, to_code: int, tariff_code: int,
+                           weight: int, length: int, width: int, height: int):
+    """Возвращает (total_sum, period_min, period_max, error_text, raw_response)"""
     url = "https://api.cdek.ru/v2/calculator/tarifflist"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -142,8 +98,12 @@ def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
     for attempt in range(3):
         try:
             resp = requests.post(url, json=payload, headers=headers, timeout=15)
+            
+            # Сохраняем полный ответ для диагностики
+            raw_response = f"Status: {resp.status_code}\nBody: {resp.text[:500]}"
+            
             if resp.status_code == 401:
-                return "TOKEN_EXPIRED", None, None, None
+                return "TOKEN_EXPIRED", None, None, "Токен истёк", raw_response
             if resp.status_code == 429:
                 time.sleep(1.5 * (attempt + 1))
                 continue
@@ -159,26 +119,43 @@ def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
                             msg = j.get("message") or j.get("error_description") or ""
                 except Exception:
                     msg = resp.text[:200]
-                return None, None, None, (msg or f"Ошибка {resp.status_code}")
+                return None, None, None, (msg or f"Ошибка {resp.status_code}"), raw_response
+            
             resp.raise_for_status()
 
             data = resp.json()
-            # tarifflist возвращает список доступных тарифов — ищем именно наш тариф_code
+            
+            # Проверяем структуру ответа
             if isinstance(data, list):
+                if len(data) == 0:
+                    return None, None, None, "API вернул пустой список тарифов", raw_response
+                
                 target = None
                 for t in data:
                     if isinstance(t, dict) and (t.get("tariff_code") == tariff_code or t.get("code") == tariff_code):
                         target = t
                         break
+                
                 if target is None:
-                    return None, None, None, "Тариф не найден среди доступных по вашему договору"
+                    # Показываем какие тарифы вернулись
+                    available_codes = [t.get("tariff_code") or t.get("code") for t in data if isinstance(t, dict)]
+                    return None, None, None, f"Тариф {tariff_code} не найден. Доступные: {available_codes}", raw_response
+                
                 data = target
-
+            
+            # Проверяем есть ли total_sum
+            if "total_sum" not in data:
+                return None, None, None, f"В ответе нет поля total_sum. Поля: {list(data.keys())}", raw_response
+            
             return (data.get("total_sum"), data.get("period_min"),
-                    data.get("period_max"), None)
-        except requests.RequestException:
+                    data.get("period_max"), None, raw_response)
+                    
+        except requests.RequestException as e:
+            if attempt == 2:  # Последняя попытка
+                return None, None, None, f"Сетевая ошибка: {e}", ""
             time.sleep(1)
-    return None, None, None, "Сетевая ошибка при запросе тарифа"
+    
+    return None, None, None, "Превышено количество попыток", ""
 
 
 def generate_excel(df_cities: pd.DataFrame, df_regions: pd.DataFrame) -> bytes:
@@ -225,22 +202,21 @@ with st.sidebar:
     st.header("📦 Параметры отправки")
     from_code = st.number_input("Код города отправления (288 = Благовещенск)", value=288, step=1)
 
-    # Пытаемся подтянуть РЕАЛЬНО доступные по договору тарифы
-    tariff_options = None
-    if client_id and client_secret:
-        available = get_available_tariffs(client_id, client_secret)
-        if available:
-            tariff_options = {f"{code} — {name}": code for code, name in available}
-
-    if not tariff_options:
-        # Запасной список (может не совпасть с вашим договором)
-        tariff_options = {
-            "136 — Посылка склад-склад": 136,
-            "137 — Посылка склад-дверь": 137,
-            "234 — Экономичная посылка склад-склад": 234,
-            "483 — Экспресс склад-склад": 483
-        }
-        st.caption("⚠️ Показаны типовые тарифы. Если ваш договор их не содержит — расчёт выдаст ошибку.")
+    # Запасной список тарифов
+    tariff_options = {
+        "136 — Посылка склад-склад": 136,
+        "137 — Посылка склад-дверь": 137,
+        "233 — Посылка дверь-склад": 233,
+        "234 — Экономичная посылка склад-склад": 234,
+        "235 — Экономичная посылка склад-дверь": 235,
+        "236 — Экономичная посылка дверь-склад": 236,
+        "291 — Посылка склад-постамат": 291,
+        "361 — Экспресс лайт дверь-постамат": 361,
+        "363 — Экспресс лайт склад-постамат": 363,
+        "366 — Посылка дверь-постамат": 366,
+        "368 — Посылка склад-постамат": 368,
+        "483 — Экспресс склад-склад": 483,
+    }
 
     selected_tariff_label = st.selectbox("Тариф СДЭК", list(tariff_options.keys()))
     tariff_code = tariff_options[selected_tariff_label]
@@ -311,9 +287,11 @@ if start_btn:
     progress_bar = st.progress(0)
     status_text = st.empty()
     metrics_placeholder = st.empty()
+    debug_placeholder = st.empty()
 
     results = []
     total = len(target_df)
+    first_debug_response = None
 
     for idx, row in enumerate(target_df.itertuples(), start=1):
         if st.session_state.stop_calc:
@@ -322,13 +300,17 @@ if start_btn:
 
         status_text.text(f"Обработано {idx} из {total}: {row.region}, {row.city}...")
 
-        price, p_min, p_max, err = calculate_tariff(
+        price, p_min, p_max, err, raw_resp = calculate_tariff_debug(
             token, from_code, row.city_code, tariff_code, weight, length, width, height
         )
 
+        # Сохраняем первый ответ для диагностики
+        if idx == 1:
+            first_debug_response = raw_resp
+
         if price == "TOKEN_EXPIRED":
             token = get_cdek_token(client_id, client_secret)
-            price, p_min, p_max, err = calculate_tariff(
+            price, p_min, p_max, err, raw_resp = calculate_tariff_debug(
                 token, from_code, row.city_code, tariff_code, weight, length, width, height
             )
 
@@ -373,6 +355,14 @@ if start_btn:
 
     st.session_state.results_df = pd.DataFrame(results)
     status_text.text("✅ Расчёт завершён!")
+    
+    # Показываем диагностику первого запроса
+    if first_debug_response:
+        with debug_placeholder.container():
+            st.divider()
+            st.subheader("🔍 Диагностика API СДЭК (первый запрос)")
+            st.caption("Техническая информация — что вернул СДЭК для первого города:")
+            st.code(first_debug_response, language=None)
 
 
 # -----------------------------------------------------------------------------
@@ -381,15 +371,13 @@ if start_btn:
 if st.session_state.results_df is not None and not st.session_state.results_df.empty:
     res_df = st.session_state.results_df.copy()
 
-    # Если вообще ни одной цены — объясняем причину
     if res_df["Стоимость (₽)"].isna().all():
         first_reason = res_df["Причина"].dropna().astype(str)
         first_reason = first_reason[first_reason != ""].iloc[0] if len(first_reason[first_reason != ""]) > 0 else "неизвестно"
         st.error(
             f"❌ Ни по одному городу не удалось получить цену. Причина от СДЭК: **«{first_reason}»**.\n\n"
-            "Скорее всего выбранный тариф недоступен по вашему договору. "
-            "Обновите страницу — слева должен появиться список ваших реальных тарифов, выберите любой из них и запустите расчёт заново. "
-            "Если список тарифов пустой — обратитесь к менеджеру СДЭК, чтобы вам подключили нужный тариф и интеграцию по API."
+            "Попробуйте другой тариф из списка слева. Если ни один не работает — обратитесь к менеджеру СДЭК, "
+            "чтобы подключили нужный тариф и интеграцию по API."
         )
 
     res_df["Статус"] = res_df["Стоимость (₽)"].apply(
