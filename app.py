@@ -1,4 +1,4 @@
-﻿import io
+import io
 import time
 import pandas as pd
 import requests
@@ -35,15 +35,15 @@ def get_cdek_token(client_id: str, client_secret: str) -> str:
     return resp.json()["access_token"]
 
 
-@st.cache_data(ttl=86400, show_spinner="Загружаем актуальную базу городов СДЭК по России...")
+@st.cache_data(ttl=86400, show_spinner="Загружаем актуальную базу ПВЗ СДЭК по России...")
 def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     token = get_cdek_token(client_id, client_secret)
     headers = {"Authorization": f"Bearer {token}"}
-    # Исправлен эндпоинт на реальный API СДЭК v2
-    url = "https://api.cdek.ru/v2/location/cities"
-    params = {"country_codes": "RU"}
+    # Правильный эндпоинт — список всех ПВЗ и постаматов
+    url = "https://api.cdek.ru/v2/deliverypoints"
+    params = {"country_code": "RU"}
 
-    resp = requests.get(url, headers=headers, params=params, timeout=60)
+    resp = requests.get(url, headers=headers, params=params, timeout=120)
     resp.raise_for_status()
     points = resp.json()
 
@@ -75,7 +75,6 @@ def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
 
 
 def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int, weight: int, length: int, width: int, height: int):
-    # Исправлен эндпоинт на реальный API СДЭК v2
     url = "https://api.cdek.ru/v2/calculator/tarifflist"
     headers = {
         "Authorization": f"Bearer {token}",
