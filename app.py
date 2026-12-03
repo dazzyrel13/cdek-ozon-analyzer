@@ -4,6 +4,7 @@ import pandas as pd
 import requests
 import streamlit as st
 from openpyxl.styles import PatternFill
+from math import radians, sin, cos, sqrt, atan2
 
 # -----------------------------------------------------------------------------
 # 1. КОНФИГУРАЦИЯ СТРАНИЦЫ И СОСТОЯНИЯ
@@ -21,7 +22,7 @@ if "stop_calc" not in st.session_state:
 
 
 # -----------------------------------------------------------------------------
-# 2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (API и Excel)
+# 2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # -----------------------------------------------------------------------------
 def get_cdek_token(client_id: str, client_secret: str) -> str:
     url = "https://api.cdek.ru/v2/oauth/token"
@@ -33,6 +34,16 @@ def get_cdek_token(client_id: str, client_secret: str) -> str:
     resp = requests.post(url, data=payload, timeout=15)
     resp.raise_for_status()
     return resp.json()["access_token"]
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    """Расстояние между двумя точками в км по формуле гаверсинусов."""
+    R = 6371
+    dlat = radians(lat2 - lat1)
+    dlon = radians(lon2 - lon1)
+    a = sin(dlat/2)**2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon/2)**2
+    c = 2 * atan2(sqrt(a), sqrt(1-a))
+    return R * c
 
 
 @st.cache_data(ttl=86400, show_spinner="Загружаем актуальную базу ПВЗ СДЭК по России...")
@@ -59,6 +70,8 @@ def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
                 "city_code": city_code,
                 "region": loc.get("region", "Не указан"),
                 "city": loc.get("city", "Не указан"),
+                "latitude": loc.get("latitude"),
+                "longitude": loc.get("longitude"),
                 "pvz_count": 0,
                 "postamat_count": 0
             }
@@ -73,16 +86,15 @@ def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     return df
 
 
-def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
-                     weight: int, length: int, width: int, height: int):
-    """Возвращает (total_sum, period_min, period_max, error_text)."""
+def calculate_all_tariffs(token: str, from_code: int, to_code: int,
+                          weight: int, length: int, width: int, height: int):
+    """Возвращает словарь {tariff_code: (price, p_min, p_max)} для всех доступных тарифов."""
     url = "https://api.cdek.ru/v2/calculator/tarifflist"
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json"
     }
     payload = {
-        "tariff_code": tariff_code,
         "from_location": {"code": from_code},
         "to_location": {"code": to_code},
         "packages": [
@@ -99,61 +111,38 @@ def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
         try:
             resp = requests.post(url, json=payload, headers=headers, timeout=15)
             if resp.status_code == 401:
-                return "TOKEN_EXPIRED", None, None, None
+                return "TOKEN_EXPIRED"
             if resp.status_code == 429:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             if resp.status_code in (400, 404):
-                msg = ""
-                try:
-                    j = resp.json()
-                    if isinstance(j, dict):
-                        errs = j.get("errors") or []
-                        if isinstance(errs, list) and errs and isinstance(errs[0], dict):
-                            msg = errs[0].get("message") or str(errs[0])
-                        else:
-                            msg = j.get("message") or j.get("error_description") or ""
-                except Exception:
-                    msg = resp.text[:200]
-                return None, None, None, (msg or f"Ошибка {resp.status_code}")
+                return {}
             resp.raise_for_status()
 
             data = resp.json()
             
-            # СДЭК возвращает {"tariff_codes": [...]}
             if isinstance(data, dict):
                 tariff_list = data.get("tariff_codes") or data.get("tariffs") or []
             elif isinstance(data, list):
                 tariff_list = data
             else:
-                return None, None, None, "Неожиданная структура ответа от СДЭК"
+                return {}
             
-            if not tariff_list:
-                return None, None, None, "СДЭК вернул пустой список тарифов"
-            
-            # Ищем нужный тариф
-            target = None
+            result = {}
             for t in tariff_list:
                 if isinstance(t, dict):
                     code = t.get("tariff_code") or t.get("code")
-                    if code == tariff_code:
-                        target = t
-                        break
+                    price = t.get("delivery_sum") or t.get("total_sum")
+                    p_min = t.get("period_min")
+                    p_max = t.get("period_max")
+                    if code and price is not None:
+                        result[code] = (price, p_min, p_max)
             
-            if target is None:
-                available = [t.get("tariff_code") or t.get("code") for t in tariff_list if isinstance(t, dict)]
-                return None, None, None, f"Тариф {tariff_code} не найден. Доступные: {available}"
-            
-            # Правильное поле — delivery_sum (не total_sum!)
-            price = target.get("delivery_sum") or target.get("total_sum")
-            p_min = target.get("period_min")
-            p_max = target.get("period_max")
-            
-            return price, p_min, p_max, None
+            return result
             
         except requests.RequestException:
             time.sleep(1)
-    return None, None, None, "Сетевая ошибка при запросе тарифа"
+    return {}
 
 
 def generate_excel(df_cities: pd.DataFrame, df_regions: pd.DataFrame) -> bytes:
@@ -200,27 +189,6 @@ with st.sidebar:
     st.header("📦 Параметры отправки")
     from_code = st.number_input("Код города отправления (288 = Благовещенск)", value=288, step=1)
 
-    # Запасной список тарифов
-    tariff_options = {
-        "136 — Посылка склад-склад": 136,
-        "137 — Посылка склад-дверь": 137,
-        "231 — Экономичная посылка дверь-дверь": 231,
-        "232 — Экономичная посылка дверь-склад": 232,
-        "233 — Посылка дверь-склад": 233,
-        "234 — Экономичная посылка склад-склад": 234,
-        "235 — Экономичная посылка склад-дверь": 235,
-        "236 — Экономичная посылка дверь-склад": 236,
-        "291 — Посылка склад-постамат": 291,
-        "361 — Экспресс лайт дверь-постамат": 361,
-        "363 — Экспресс лайт склад-постамат": 363,
-        "366 — Посылка дверь-постамат": 366,
-        "368 — Посылка склад-постамат": 368,
-        "483 — Экспресс склад-склад": 483,
-    }
-
-    selected_tariff_label = st.selectbox("Тариф СДЭК", list(tariff_options.keys()))
-    tariff_code = tariff_options[selected_tariff_label]
-
     weight = st.number_input("Вес посылки (граммы)", min_value=1, value=1500, step=100)
     col_l, col_w, col_h = st.columns(3)
     with col_l:
@@ -256,9 +224,12 @@ all_regions = sorted(cities_df["region"].unique().tolist())
 st.subheader("1. Выберите область проверки")
 check_mode = st.radio(
     "Что проверяем?",
-    ["Выбранные регионы (быстрый тест)", "Вся Россия (~3 500 городов, займёт 15–20 минут)"],
+    ["Выбранные регионы (быстрый тест)", "Вся Россия (~3 500 городов)", "🔍 Поиск ближайших альтернатив"],
     horizontal=True
 )
+
+target_df = pd.DataFrame()
+selected_city_code = None
 
 if check_mode == "Выбранные регионы (быстрый тест)":
     selected_regions = st.multiselect(
@@ -267,89 +238,205 @@ if check_mode == "Выбранные регионы (быстрый тест)":
         default=[r for r in ["Амурская область", "Приморский край", "Ростовская область"] if r in all_regions]
     )
     target_df = cities_df[cities_df["region"].isin(selected_regions)].copy()
-else:
+elif check_mode == "Вся Россия (~3 500 городов)":
     target_df = cities_df.copy()
-
-st.write(f"Городов и посёлков к проверке: **{len(target_df)}**")
-
-col_btn1, col_btn2 = st.columns([1, 4])
-with col_btn1:
-    start_btn = st.button("🚀 Запустить расчёт", type="primary", disabled=len(target_df) == 0)
-with col_btn2:
-    if st.button("🛑 Остановить"):
-        st.session_state.stop_calc = True
-
-
-if start_btn:
-    st.session_state.stop_calc = False
-    token = get_cdek_token(client_id, client_secret)
-
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    metrics_placeholder = st.empty()
-
-    results = []
-    total = len(target_df)
-
-    for idx, row in enumerate(target_df.itertuples(), start=1):
-        if st.session_state.stop_calc:
-            st.warning("Расчёт остановлен пользователем. Показаны уже собранные данные.")
-            break
-
-        status_text.text(f"Обработано {idx} из {total}: {row.region}, {row.city}...")
-
-        price, p_min, p_max, err = calculate_tariff(
-            token, from_code, row.city_code, tariff_code, weight, length, width, height
+else:
+    # Режим поиска ближайших альтернатив
+    st.subheader("Поиск города для анализа")
+    search_query = st.text_input("Введите название города или посёлка:", placeholder="Например: Благовещенск")
+    top_n = st.number_input("Сколько ближайших альтернатив показать:", min_value=1, max_value=20, value=5, step=1)
+    
+    if search_query:
+        mask = (
+            cities_df["city"].str.contains(search_query, case=False, na=False) |
+            cities_df["region"].str.contains(search_query, case=False, na=False)
         )
+        search_results = cities_df[mask]
+        
+        if len(search_results) > 0:
+            st.write(f"Найдено {len(search_results)} населённых пунктов:")
+            st.dataframe(search_results[["region", "city", "pvz_count", "postamat_count"]].rename(
+                columns={"region": "Регион", "city": "Населённый пункт", "pvz_count": "ПВЗ", "postamat_count": "Постаматы"}
+            ), use_container_width=True, hide_index=True)
+            
+            selected_city_code = st.selectbox(
+                "Выберите город:",
+                options=search_results["city_code"].tolist(),
+                format_func=lambda x: f"{cities_df[cities_df['city_code'] == x]['city'].values[0]} ({cities_df[cities_df['city_code'] == x]['region'].values[0]})"
+            )
+            
+            # Для расчёта будем проверять только города с координатами в радиусе 500 км
+            sel_row = cities_df[cities_df["city_code"] == selected_city_code].iloc[0]
+            sel_lat, sel_lon = sel_row["latitude"], sel_row["longitude"]
+            
+            if pd.notna(sel_lat) and pd.notna(sel_lon):
+                cities_df = cities_df.copy()
+                cities_df["distance_km"] = cities_df.apply(
+                    lambda r: haversine(sel_lat, sel_lon, r["latitude"], r["longitude"]) 
+                    if pd.notna(r["latitude"]) and pd.notna(r["longitude"]) else 99999,
+                    axis=1
+                )
+                # Берём города в радиусе 500 км + сам выбранный
+                target_df = cities_df[cities_df["distance_km"] <= 500].copy()
+                st.info(f"📍 Будут проверены города в радиусе **500 км** от выбранного ({len(target_df)} городов). Это займёт ~2-3 минуты.")
+            else:
+                st.warning("⚠️ У выбранного города нет координат. Будут проверены все города России.")
+                target_df = cities_df.copy()
+        else:
+            st.warning("Ничего не найдено. Попробуйте другой запрос.")
 
-        if price == "TOKEN_EXPIRED":
-            token = get_cdek_token(client_id, client_secret)
-            price, p_min, p_max, err = calculate_tariff(
-                token, from_code, row.city_code, tariff_code, weight, length, width, height
+if len(target_df) > 0:
+    st.write(f"Городов и посёлков к проверке: **{len(target_df)}**")
+
+    col_btn1, col_btn2 = st.columns([1, 4])
+    with col_btn1:
+        start_btn = st.button("🚀 Запустить расчёт", type="primary", disabled=len(target_df) == 0)
+    with col_btn2:
+        if st.button("🛑 Остановить"):
+            st.session_state.stop_calc = True
+
+    if start_btn:
+        st.session_state.stop_calc = False
+        token = get_cdek_token(client_id, client_secret)
+
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        metrics_placeholder = st.empty()
+
+        results = []
+        total = len(target_df)
+
+        for idx, row in enumerate(target_df.itertuples(), start=1):
+            if st.session_state.stop_calc:
+                st.warning("Расчёт остановлен пользователем. Показаны уже собранные данные.")
+                break
+
+            status_text.text(f"Обработано {idx} из {total}: {row.region}, {row.city}...")
+
+            tariffs_data = calculate_all_tariffs(
+                token, from_code, row.city_code, weight, length, width, height
             )
 
-        if price is not None and isinstance(price, (int, float)):
-            status = "Выгодно" if price <= max_price else "Невыгодно"
-            days_str = f"{p_min}-{p_max}" if p_min != p_max else f"{p_min}"
-            reason = ""
-        else:
-            price = None
-            status = "Тариф недоступен"
-            days_str = "-"
-            reason = err or "Неизвестная ошибка"
+            if tariffs_data == "TOKEN_EXPIRED":
+                token = get_cdek_token(client_id, client_secret)
+                tariffs_data = calculate_all_tariffs(
+                    token, from_code, row.city_code, weight, length, width, height
+                )
 
-        results.append({
-            "Регион": row.region,
-            "Населённый пункт": row.city,
-            "Код города СДЭК": row.city_code,
-            "ПВЗ (шт)": row.pvz_count,
-            "Постаматы (шт)": row.postamat_count,
-            "Стоимость (₽)": price,
-            "Срок (дн)": days_str,
-            "Статус": status,
-            "Причина": reason
-        })
+            if isinstance(tariffs_data, dict) and len(tariffs_data) > 0:
+                min_price = min(price for price, _, _ in tariffs_data.values())
+                min_tariff = min(tariffs_data.keys(), key=lambda k: tariffs_data[k][0])
+                min_p_min = tariffs_data[min_tariff][1]
+                min_p_max = tariffs_data[min_tariff][2]
+                
+                status = "Выгодно" if min_price <= max_price else "Невыгодно"
+                days_str = f"{min_p_min}-{min_p_max}" if min_p_min != min_p_max else f"{min_p_min}"
+                
+                tariffs_str = "; ".join([f"{code}: {price}₽" for code, (price, _, _) in sorted(tariffs_data.items())])
+                
+                results.append({
+                    "Регион": row.region,
+                    "Населённый пункт": row.city,
+                    "Код города СДЭК": row.city_code,
+                    "ПВЗ (шт)": row.pvz_count,
+                    "Постаматы (шт)": row.postamat_count,
+                    "Мин. цена (₽)": min_price,
+                    "Тариф": min_tariff,
+                    "Срок (дн)": days_str,
+                    "Статус": status,
+                    "Все тарифы": tariffs_str,
+                    "Расстояние (км)": row.get("distance_km") if hasattr(row, "distance_km") else None
+                })
+            else:
+                results.append({
+                    "Регион": row.region,
+                    "Населённый пункт": row.city,
+                    "Код города СДЭК": row.city_code,
+                    "ПВЗ (шт)": row.pvz_count,
+                    "Постаматы (шт)": row.postamat_count,
+                    "Мин. цена (₽)": None,
+                    "Тариф": None,
+                    "Срок (дн)": "-",
+                    "Статус": "Тариф недоступен",
+                    "Все тарифы": "Нет доступных тарифов",
+                    "Расстояние (км)": row.get("distance_km") if hasattr(row, "distance_km") else None
+                })
 
-        if idx % 5 == 0 or idx == total:
-            progress_bar.progress(idx / total)
-            temp_df = pd.DataFrame(results)
-            valid_prices = temp_df["Стоимость (₽)"].dropna()
-            profitable_cnt = (temp_df["Статус"] == "Выгодно").sum()
-            unprofitable_cnt = (temp_df["Статус"] == "Невыгодно").sum()
-            avg_p = int(valid_prices.mean()) if len(valid_prices) > 0 else 0
+            if idx % 5 == 0 or idx == total:
+                progress_bar.progress(idx / total)
+                temp_df = pd.DataFrame(results)
+                valid_prices = temp_df["Мин. цена (₽)"].dropna()
+                profitable_cnt = (temp_df["Статус"] == "Выгодно").sum()
+                unprofitable_cnt = (temp_df["Статус"] == "Невыгодно").sum()
+                avg_p = int(valid_prices.mean()) if len(valid_prices) > 0 else 0
 
-            with metrics_placeholder.container():
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Проверено городов", f"{idx} / {total}")
-                m2.metric("Выгодных", profitable_cnt)
-                m3.metric("Невыгодных", unprofitable_cnt)
-                m4.metric("Средняя цена", f"{avg_p} ₽")
+                with metrics_placeholder.container():
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Проверено городов", f"{idx} / {total}")
+                    m2.metric("Выгодных", profitable_cnt)
+                    m3.metric("Невыгодных", unprofitable_cnt)
+                    m4.metric("Средняя цена", f"{avg_p} ₽")
 
-        time.sleep(0.12)
+            time.sleep(0.12)
 
-    st.session_state.results_df = pd.DataFrame(results)
-    status_text.text("✅ Расчёт завершён!")
+        st.session_state.results_df = pd.DataFrame(results)
+        status_text.text("✅ Расчёт завершён!")
 
+        # === БЛОК БЛИЖАЙШИХ АЛЬТЕРНАТИВ ===
+        if check_mode == "🔍 Поиск ближайших альтернатив" and selected_city_code:
+            st.divider()
+            st.subheader("🔍 Ближайшие альтернативы (даже в других регионах)")
+            
+            res_df = st.session_state.results_df.copy()
+            res_df_with_price = res_df[res_df["Мин. цена (₽)"].notna()].copy()
+            
+            # Находим цену выбранного города
+            selected_row = res_df[res_df["Код города СДЭК"] == selected_city_code]
+            selected_price = selected_row["Мин. цена (₽)"].values[0] if len(selected_row) > 0 else None
+            
+            if selected_price is not None:
+                st.info(f"💰 Доставка в выбранный город: **{selected_price} ₽**")
+            
+            # Исключаем выбранный город, сортируем по расстоянию
+            alternatives = res_df_with_price[res_df_with_price["Код города СДЭК"] != selected_city_code].copy()
+            
+            if "Расстояние (км)" in alternatives.columns:
+                alternatives = alternatives.sort_values("Расстояние (км)")
+            else:
+                alternatives = alternatives.sort_values("Мин. цена (₽)")
+            
+            top_alternatives = alternatives.head(top_n)
+            
+            if len(top_alternatives) > 0:
+                st.write(f"**Топ-{top_n} ближайших городов с ПВЗ:**")
+                
+                for idx, row in top_alternatives.iterrows():
+                    distance = row.get("Расстояние (км)")
+                    price = row["Мин. цена (₽)"]
+                    
+                    # Сравниваем с выбранным городом
+                    diff_text = ""
+                    if selected_price is not None:
+                        diff = price - selected_price
+                        if diff < 0:
+                            diff_text = f" 🟢 **дешевле на {abs(int(diff))} ₽**"
+                        elif diff > 0:
+                            diff_text = f" 🔴 дороже на {int(diff)} ₽"
+                        else:
+                            diff_text = " ⚪ та же цена"
+                    
+                    distance_str = f"**{int(distance)} км**" if distance and distance < 99999 else "—"
+                    
+                    st.markdown(f"""
+                    **📍 {row['Населённый пункт']}** ({row['Регион']})
+                    - Расстояние: {distance_str}
+                    - Цена: **{int(price)} ₽** (тариф {row['Тариф']}){diff_text}
+                    - Срок: {row['Срок (дн)']} дн. | ПВЗ: {row['ПВЗ (шт)']} | Постаматы: {row['Постаматы (шт)']}
+                    """)
+                
+                st.info("💡 Если доставка в ваш город дорогая — предложите клиенту забрать посылку в одном из этих городов. Часто соседний город в другом регионе оказывается ближе и дешевле!")
+            else:
+                st.warning("Не удалось найти альтернативы с доступными тарифами.")
 
 # -----------------------------------------------------------------------------
 # 5. ВЫВОД РЕЗУЛЬТАТОВ
@@ -357,47 +444,10 @@ if start_btn:
 if st.session_state.results_df is not None and not st.session_state.results_df.empty:
     res_df = st.session_state.results_df.copy()
 
-    if res_df["Стоимость (₽)"].isna().all():
-        first_reason = res_df["Причина"].dropna().astype(str)
-        first_reason = first_reason[first_reason != ""].iloc[0] if len(first_reason[first_reason != ""]) > 0 else "неизвестно"
-        st.error(
-            f"❌ Ни по одному городу не удалось получить цену. Причина от СДЭК: **«{first_reason}»**.\n\n"
-            "Попробуйте другой тариф из списка слева. Если ни один не работает — обратитесь к менеджеру СДЭК, "
-            "чтобы подключили нужный тариф и интеграцию по API."
-        )
-
-    res_df["Статус"] = res_df["Стоимость (₽)"].apply(
-        lambda x: "Тариф недоступен" if pd.isna(x) else ("Выгодно" if x <= max_price else "Невыгодно")
-    )
-
-    region_summary = []
-    for reg, group in res_df.groupby("Регион"):
-        valid = group.dropna(subset=["Стоимость (₽)"])
-        total_c = len(group)
-        prof_c = (group["Статус"] == "Выгодно").sum()
-        pct = round((prof_c / total_c) * 100, 1) if total_c > 0 else 0
-        min_p = round(valid["Стоимость (₽)"].min(), 0) if not valid.empty else None
-        avg_p = round(valid["Стоимость (₽)"].mean(), 0) if not valid.empty else None
-        max_p = round(valid["Стоимость (₽)"].max(), 0) if not valid.empty else None
-
-        region_summary.append({
-            "Регион": reg,
-            "Всего городов с точками": total_c,
-            "Выгодных городов": prof_c,
-            "Доля выгодных (%)": pct,
-            "Мин. цена (₽)": min_p,
-            "Средняя цена (₽)": avg_p,
-            "Макс. цена (₽)": max_p
-        })
-
-    df_regions = pd.DataFrame(region_summary).sort_values(
-        by=["Доля выгодных (%)", "Средняя цена (₽)"], ascending=[False, True]
-    )
-
     st.divider()
     st.subheader("2. Результаты анализа")
 
-    excel_data = generate_excel(res_df, df_regions)
+    excel_data = generate_excel(res_df, pd.DataFrame())
     st.download_button(
         label="📥 Скачать полный отчёт в Excel (.xlsx)",
         data=excel_data,
@@ -405,10 +455,34 @@ if st.session_state.results_df is not None and not st.session_state.results_df.e
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
-    tab1, tab2 = st.tabs(["🗺️ Сводка по регионам (для Ozon)", "🏙️ Все населённые пункты"])
+    tab1, tab2 = st.tabs(["🗺️ Сводка по регионам", "🏙️ Все населённые пункты"])
 
     with tab1:
-        st.caption("Используйте эту таблицу для настройки шага «География» в Ozon realFBS: регионы с долей выгодных 100% можно включать целиком, а где доля ниже — исключать дорогие посёлки.")
+        region_summary = []
+        for reg, group in res_df.groupby("Регион"):
+            valid = group.dropna(subset=["Мин. цена (₽)"])
+            total_c = len(group)
+            prof_c = (group["Статус"] == "Выгодно").sum()
+            pct = round((prof_c / total_c) * 100, 1) if total_c > 0 else 0
+            min_p = round(valid["Мин. цена (₽)"].min(), 0) if not valid.empty else None
+            avg_p = round(valid["Мин. цена (₽)"].mean(), 0) if not valid.empty else None
+            max_p = round(valid["Мин. цена (₽)"].max(), 0) if not valid.empty else None
+
+            region_summary.append({
+                "Регион": reg,
+                "Всего городов с точками": total_c,
+                "Выгодных городов": prof_c,
+                "Доля выгодных (%)": pct,
+                "Мин. цена (₽)": min_p,
+                "Средняя цена (₽)": avg_p,
+                "Макс. цена (₽)": max_p
+            })
+
+        df_regions = pd.DataFrame(region_summary).sort_values(
+            by=["Доля выгодных (%)", "Средняя цена (₽)"], ascending=[False, True]
+        )
+        
+        st.caption("Используйте эту таблицу для настройки шага «География» в Ozon realFBS.")
         st.dataframe(df_regions, use_container_width=True, hide_index=True)
 
     with tab2:
