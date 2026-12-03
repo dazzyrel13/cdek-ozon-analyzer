@@ -73,9 +73,9 @@ def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     return df
 
 
-def calculate_tariff_debug(token: str, from_code: int, to_code: int, tariff_code: int,
-                           weight: int, length: int, width: int, height: int):
-    """Возвращает (total_sum, period_min, period_max, error_text, raw_response)"""
+def calculate_tariff(token: str, from_code: int, to_code: int, tariff_code: int,
+                     weight: int, length: int, width: int, height: int):
+    """Возвращает (total_sum, period_min, period_max, error_text)."""
     url = "https://api.cdek.ru/v2/calculator/tarifflist"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -98,12 +98,8 @@ def calculate_tariff_debug(token: str, from_code: int, to_code: int, tariff_code
     for attempt in range(3):
         try:
             resp = requests.post(url, json=payload, headers=headers, timeout=15)
-            
-            # Сохраняем полный ответ для диагностики
-            raw_response = f"Status: {resp.status_code}\nBody: {resp.text[:500]}"
-            
             if resp.status_code == 401:
-                return "TOKEN_EXPIRED", None, None, "Токен истёк", raw_response
+                return "TOKEN_EXPIRED", None, None, None
             if resp.status_code == 429:
                 time.sleep(1.5 * (attempt + 1))
                 continue
@@ -119,43 +115,45 @@ def calculate_tariff_debug(token: str, from_code: int, to_code: int, tariff_code
                             msg = j.get("message") or j.get("error_description") or ""
                 except Exception:
                     msg = resp.text[:200]
-                return None, None, None, (msg or f"Ошибка {resp.status_code}"), raw_response
-            
+                return None, None, None, (msg or f"Ошибка {resp.status_code}")
             resp.raise_for_status()
 
             data = resp.json()
             
-            # Проверяем структуру ответа
-            if isinstance(data, list):
-                if len(data) == 0:
-                    return None, None, None, "API вернул пустой список тарифов", raw_response
-                
-                target = None
-                for t in data:
-                    if isinstance(t, dict) and (t.get("tariff_code") == tariff_code or t.get("code") == tariff_code):
+            # СДЭК возвращает {"tariff_codes": [...]}
+            if isinstance(data, dict):
+                tariff_list = data.get("tariff_codes") or data.get("tariffs") or []
+            elif isinstance(data, list):
+                tariff_list = data
+            else:
+                return None, None, None, "Неожиданная структура ответа от СДЭК"
+            
+            if not tariff_list:
+                return None, None, None, "СДЭК вернул пустой список тарифов"
+            
+            # Ищем нужный тариф
+            target = None
+            for t in tariff_list:
+                if isinstance(t, dict):
+                    code = t.get("tariff_code") or t.get("code")
+                    if code == tariff_code:
                         target = t
                         break
-                
-                if target is None:
-                    # Показываем какие тарифы вернулись
-                    available_codes = [t.get("tariff_code") or t.get("code") for t in data if isinstance(t, dict)]
-                    return None, None, None, f"Тариф {tariff_code} не найден. Доступные: {available_codes}", raw_response
-                
-                data = target
             
-            # Проверяем есть ли total_sum
-            if "total_sum" not in data:
-                return None, None, None, f"В ответе нет поля total_sum. Поля: {list(data.keys())}", raw_response
+            if target is None:
+                available = [t.get("tariff_code") or t.get("code") for t in tariff_list if isinstance(t, dict)]
+                return None, None, None, f"Тариф {tariff_code} не найден. Доступные: {available}"
             
-            return (data.get("total_sum"), data.get("period_min"),
-                    data.get("period_max"), None, raw_response)
-                    
-        except requests.RequestException as e:
-            if attempt == 2:  # Последняя попытка
-                return None, None, None, f"Сетевая ошибка: {e}", ""
+            # Правильное поле — delivery_sum (не total_sum!)
+            price = target.get("delivery_sum") or target.get("total_sum")
+            p_min = target.get("period_min")
+            p_max = target.get("period_max")
+            
+            return price, p_min, p_max, None
+            
+        except requests.RequestException:
             time.sleep(1)
-    
-    return None, None, None, "Превышено количество попыток", ""
+    return None, None, None, "Сетевая ошибка при запросе тарифа"
 
 
 def generate_excel(df_cities: pd.DataFrame, df_regions: pd.DataFrame) -> bytes:
@@ -206,6 +204,8 @@ with st.sidebar:
     tariff_options = {
         "136 — Посылка склад-склад": 136,
         "137 — Посылка склад-дверь": 137,
+        "231 — Экономичная посылка дверь-дверь": 231,
+        "232 — Экономичная посылка дверь-склад": 232,
         "233 — Посылка дверь-склад": 233,
         "234 — Экономичная посылка склад-склад": 234,
         "235 — Экономичная посылка склад-дверь": 235,
@@ -287,11 +287,9 @@ if start_btn:
     progress_bar = st.progress(0)
     status_text = st.empty()
     metrics_placeholder = st.empty()
-    debug_placeholder = st.empty()
 
     results = []
     total = len(target_df)
-    first_debug_response = None
 
     for idx, row in enumerate(target_df.itertuples(), start=1):
         if st.session_state.stop_calc:
@@ -300,17 +298,13 @@ if start_btn:
 
         status_text.text(f"Обработано {idx} из {total}: {row.region}, {row.city}...")
 
-        price, p_min, p_max, err, raw_resp = calculate_tariff_debug(
+        price, p_min, p_max, err = calculate_tariff(
             token, from_code, row.city_code, tariff_code, weight, length, width, height
         )
 
-        # Сохраняем первый ответ для диагностики
-        if idx == 1:
-            first_debug_response = raw_resp
-
         if price == "TOKEN_EXPIRED":
             token = get_cdek_token(client_id, client_secret)
-            price, p_min, p_max, err, raw_resp = calculate_tariff_debug(
+            price, p_min, p_max, err = calculate_tariff(
                 token, from_code, row.city_code, tariff_code, weight, length, width, height
             )
 
@@ -355,14 +349,6 @@ if start_btn:
 
     st.session_state.results_df = pd.DataFrame(results)
     status_text.text("✅ Расчёт завершён!")
-    
-    # Показываем диагностику первого запроса
-    if first_debug_response:
-        with debug_placeholder.container():
-            st.divider()
-            st.subheader("🔍 Диагностика API СДЭК (первый запрос)")
-            st.caption("Техническая информация — что вернул СДЭК для первого города:")
-            st.code(first_debug_response, language=None)
 
 
 # -----------------------------------------------------------------------------
