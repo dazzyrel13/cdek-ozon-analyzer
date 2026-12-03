@@ -345,7 +345,7 @@ if len(target_df) > 0:
                     "Срок (дн)": days_str,
                     "Статус": status,
                     "Все тарифы": tariffs_str,
-                    "Расстояние (км)": row.get("distance_km") if hasattr(row, "distance_km") else None
+                    "Расстояние (км)": getattr(row, "distance_km", None)
                 })
             else:
                 results.append({
@@ -359,7 +359,7 @@ if len(target_df) > 0:
                     "Срок (дн)": "-",
                     "Статус": "Тариф недоступен",
                     "Все тарифы": "Нет доступных тарифов",
-                    "Расстояние (км)": row.get("distance_km") if hasattr(row, "distance_km") else None
+                    "Расстояние (км)": getattr(row, "distance_km", None)
                 })
 
             if idx % 5 == 0 or idx == total:
