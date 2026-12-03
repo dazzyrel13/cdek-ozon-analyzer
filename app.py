@@ -46,6 +46,13 @@ def haversine(lat1, lon1, lat2, lon2):
     return R * c
 
 
+def calc_chargeable_weight(weight_g: int, length_cm: int, width_cm: int, height_cm: int) -> int:
+    """Расчётный вес по правилам СДЭК: максимум из физического и объёмного.
+    Объёмный (г) = Д × Ш × В / 5 (если размеры в см)."""
+    volume_weight = (length_cm * width_cm * height_cm) / 5
+    return max(weight_g, int(volume_weight))
+
+
 @st.cache_data(ttl=86400, show_spinner="Загружаем актуальную базу ПВЗ СДЭК по России...")
 def fetch_cdek_cities(client_id: str, client_secret: str) -> pd.DataFrame:
     token = get_cdek_token(client_id, client_secret)
@@ -198,9 +205,23 @@ with st.sidebar:
     with col_h:
         height = st.number_input("Высота (см)", min_value=1, value=10)
 
+    # Автоматический расчёт расчётного веса
+    chargeable_weight = calc_chargeable_weight(weight, length, width, height)
+    volume_weight = int((length * width * height) / 5)
+    st.caption(f"📊 Объёмный вес: **{volume_weight} г** | Расчётный вес: **{chargeable_weight} г**")
+
+    st.divider()
+    st.header("💰 Объявленная стоимость и налоги")
+    declared_value = st.number_input("Объявленная стоимость (₽)", min_value=0, value=1000, step=100)
+    declared_fee_pct = st.number_input("Процент сбора за ОЦ (%)", min_value=0.0, max_value=10.0, value=1.0, step=0.1, format="%.1f")
+    vat_rate = st.number_input("НДС (%)", min_value=0.0, max_value=30.0, value=20.0, step=1.0, format="%.0f")
+
+    declared_fee = round(declared_value * declared_fee_pct / 100, 2)
+    st.caption(f"💵 Сбор за ОЦ: **{declared_fee} ₽** ({declared_value} × {declared_fee_pct}%)")
+
     st.divider()
     st.header("💰 Фильтр рентабельности")
-    max_price = st.number_input("Макс. выгодная цена доставки (₽)", min_value=50, value=800, step=50)
+    max_price = st.number_input("Макс. выгодная цена доставки (₽, итого с НДС и сбором)", min_value=50, value=800, step=50)
 
 
 # -----------------------------------------------------------------------------
@@ -241,7 +262,6 @@ if check_mode == "Выбранные регионы (быстрый тест)":
 elif check_mode == "Вся Россия (~3 500 городов)":
     target_df = cities_df.copy()
 else:
-    # Режим поиска ближайших альтернатив
     st.subheader("Поиск города для анализа")
     search_query = st.text_input("Введите название города или посёлка:", placeholder="Например: Благовещенск")
     top_n = st.number_input("Сколько ближайших альтернатив показать:", min_value=1, max_value=20, value=5, step=1)
@@ -265,7 +285,6 @@ else:
                 format_func=lambda x: f"{cities_df[cities_df['city_code'] == x]['city'].values[0]} ({cities_df[cities_df['city_code'] == x]['region'].values[0]})"
             )
             
-            # Для расчёта будем проверять только города с координатами в радиусе 500 км
             sel_row = cities_df[cities_df["city_code"] == selected_city_code].iloc[0]
             sel_lat, sel_lon = sel_row["latitude"], sel_row["longitude"]
             
@@ -276,7 +295,6 @@ else:
                     if pd.notna(r["latitude"]) and pd.notna(r["longitude"]) else 99999,
                     axis=1
                 )
-                # Берём города в радиусе 500 км + сам выбранный
                 target_df = cities_df[cities_df["distance_km"] <= 500].copy()
                 st.info(f"📍 Будут проверены города в радиусе **500 км** от выбранного ({len(target_df)} городов). Это займёт ~2-3 минуты.")
             else:
@@ -313,26 +331,34 @@ if len(target_df) > 0:
 
             status_text.text(f"Обработано {idx} из {total}: {row.region}, {row.city}...")
 
+            # Используем расчётный вес (как делает СДЭК)
             tariffs_data = calculate_all_tariffs(
-                token, from_code, row.city_code, weight, length, width, height
+                token, from_code, row.city_code, chargeable_weight, length, width, height
             )
 
             if tariffs_data == "TOKEN_EXPIRED":
                 token = get_cdek_token(client_id, client_secret)
                 tariffs_data = calculate_all_tariffs(
-                    token, from_code, row.city_code, weight, length, width, height
+                    token, from_code, row.city_code, chargeable_weight, length, width, height
                 )
 
             if isinstance(tariffs_data, dict) and len(tariffs_data) > 0:
-                min_price = min(price for price, _, _ in tariffs_data.values())
+                # Находим тариф с минимальной базовой ценой
                 min_tariff = min(tariffs_data.keys(), key=lambda k: tariffs_data[k][0])
-                min_p_min = tariffs_data[min_tariff][1]
-                min_p_max = tariffs_data[min_tariff][2]
+                base_price, p_min, p_max = tariffs_data[min_tariff]
                 
-                status = "Выгодно" if min_price <= max_price else "Невыгодно"
-                days_str = f"{min_p_min}-{min_p_max}" if min_p_min != min_p_max else f"{min_p_min}"
+                # Автоматический расчёт итоговой цены: база + сбор за ОЦ + НДС
+                vat_amount = round(base_price * vat_rate / 100, 2)
+                total_price = round(base_price + declared_fee + vat_amount, 2)
                 
-                tariffs_str = "; ".join([f"{code}: {price}₽" for code, (price, _, _) in sorted(tariffs_data.items())])
+                status = "Выгодно" if total_price <= max_price else "Невыгодно"
+                days_str = f"{p_min}-{p_max}" if p_min != p_max else f"{p_min}"
+                
+                # Все тарифы с итоговыми ценами
+                tariffs_str = "; ".join([
+                    f"{code}: {round(p + declared_fee + p * vat_rate / 100, 2)}₽" 
+                    for code, (p, _, _) in sorted(tariffs_data.items())
+                ])
                 
                 results.append({
                     "Регион": row.region,
@@ -340,11 +366,14 @@ if len(target_df) > 0:
                     "Код города СДЭК": row.city_code,
                     "ПВЗ (шт)": row.pvz_count,
                     "Постаматы (шт)": row.postamat_count,
-                    "Мин. цена (₽)": min_price,
+                    "Базовая цена (₽)": base_price,
+                    "Сбор за ОЦ (₽)": declared_fee,
+                    "НДС (₽)": vat_amount,
+                    "Итого (₽)": total_price,
                     "Тариф": min_tariff,
                     "Срок (дн)": days_str,
                     "Статус": status,
-                    "Все тарифы": tariffs_str,
+                    "Все тарифы (итого)": tariffs_str,
                     "Расстояние (км)": getattr(row, "distance_km", None)
                 })
             else:
@@ -354,18 +383,21 @@ if len(target_df) > 0:
                     "Код города СДЭК": row.city_code,
                     "ПВЗ (шт)": row.pvz_count,
                     "Постаматы (шт)": row.postamat_count,
-                    "Мин. цена (₽)": None,
+                    "Базовая цена (₽)": None,
+                    "Сбор за ОЦ (₽)": None,
+                    "НДС (₽)": None,
+                    "Итого (₽)": None,
                     "Тариф": None,
                     "Срок (дн)": "-",
                     "Статус": "Тариф недоступен",
-                    "Все тарифы": "Нет доступных тарифов",
+                    "Все тарифы (итого)": "Нет доступных тарифов",
                     "Расстояние (км)": getattr(row, "distance_km", None)
                 })
 
             if idx % 5 == 0 or idx == total:
                 progress_bar.progress(idx / total)
                 temp_df = pd.DataFrame(results)
-                valid_prices = temp_df["Мин. цена (₽)"].dropna()
+                valid_prices = temp_df["Итого (₽)"].dropna()
                 profitable_cnt = (temp_df["Статус"] == "Выгодно").sum()
                 unprofitable_cnt = (temp_df["Статус"] == "Невыгодно").sum()
                 avg_p = int(valid_prices.mean()) if len(valid_prices) > 0 else 0
@@ -375,7 +407,7 @@ if len(target_df) > 0:
                     m1.metric("Проверено городов", f"{idx} / {total}")
                     m2.metric("Выгодных", profitable_cnt)
                     m3.metric("Невыгодных", unprofitable_cnt)
-                    m4.metric("Средняя цена", f"{avg_p} ₽")
+                    m4.metric("Средняя цена (итого)", f"{avg_p} ₽")
 
             time.sleep(0.12)
 
@@ -388,22 +420,20 @@ if len(target_df) > 0:
             st.subheader("🔍 Ближайшие альтернативы (даже в других регионах)")
             
             res_df = st.session_state.results_df.copy()
-            res_df_with_price = res_df[res_df["Мин. цена (₽)"].notna()].copy()
+            res_df_with_price = res_df[res_df["Итого (₽)"].notna()].copy()
             
-            # Находим цену выбранного города
             selected_row = res_df[res_df["Код города СДЭК"] == selected_city_code]
-            selected_price = selected_row["Мин. цена (₽)"].values[0] if len(selected_row) > 0 else None
+            selected_price = selected_row["Итого (₽)"].values[0] if len(selected_row) > 0 else None
             
             if selected_price is not None:
-                st.info(f"💰 Доставка в выбранный город: **{selected_price} ₽**")
+                st.info(f"💰 Доставка в выбранный город: **{selected_price} ₽** (итого с НДС и сбором за ОЦ)")
             
-            # Исключаем выбранный город, сортируем по расстоянию
             alternatives = res_df_with_price[res_df_with_price["Код города СДЭК"] != selected_city_code].copy()
             
             if "Расстояние (км)" in alternatives.columns:
                 alternatives = alternatives.sort_values("Расстояние (км)")
             else:
-                alternatives = alternatives.sort_values("Мин. цена (₽)")
+                alternatives = alternatives.sort_values("Итого (₽)")
             
             top_alternatives = alternatives.head(top_n)
             
@@ -412,9 +442,8 @@ if len(target_df) > 0:
                 
                 for idx, row in top_alternatives.iterrows():
                     distance = row.get("Расстояние (км)")
-                    price = row["Мин. цена (₽)"]
+                    price = row["Итого (₽)"]
                     
-                    # Сравниваем с выбранным городом
                     diff_text = ""
                     if selected_price is not None:
                         diff = price - selected_price
@@ -460,13 +489,13 @@ if st.session_state.results_df is not None and not st.session_state.results_df.e
     with tab1:
         region_summary = []
         for reg, group in res_df.groupby("Регион"):
-            valid = group.dropna(subset=["Мин. цена (₽)"])
+            valid = group.dropna(subset=["Итого (₽)"])
             total_c = len(group)
             prof_c = (group["Статус"] == "Выгодно").sum()
             pct = round((prof_c / total_c) * 100, 1) if total_c > 0 else 0
-            min_p = round(valid["Мин. цена (₽)"].min(), 0) if not valid.empty else None
-            avg_p = round(valid["Мин. цена (₽)"].mean(), 0) if not valid.empty else None
-            max_p = round(valid["Мин. цена (₽)"].max(), 0) if not valid.empty else None
+            min_p = round(valid["Итого (₽)"].min(), 0) if not valid.empty else None
+            avg_p = round(valid["Итого (₽)"].mean(), 0) if not valid.empty else None
+            max_p = round(valid["Итого (₽)"].max(), 0) if not valid.empty else None
 
             region_summary.append({
                 "Регион": reg,
